@@ -26,8 +26,10 @@ export interface AcceptanceConfig {
   authenticatedKey?: string
   baseUrl: string
   capabilities: Record<AcceptanceCapability, boolean>
+  cdnVersion: '1' | '2'
   forcePathStyle: boolean
   forwardedHost?: string
+  imgProxyDevelopmentErrorsMode: boolean
   profile: AcceptanceProfile
   region: string
   resourcePrefix: string
@@ -39,12 +41,19 @@ export interface AcceptanceConfig {
   s3Endpoint: string
   s3SecretAccessKey?: string
   serviceKey?: string
+  storageFileBackendPath?: string
+  storageS3Bucket?: string
+  storageS3Endpoint?: string
+  storageS3ForcePathStyle: boolean
+  storageS3Region: string
   supportsPathEdges: boolean
   storageBackend?: string
   target: 'local' | 'remote'
   tenantId?: string
   tlsRejectUnauthorized: boolean
   tusEndpoint: string
+  usageLedgerUrl?: string
+  usagePrefix?: string
   vectorBucketProvider: AcceptanceVectorBucketProvider
 }
 
@@ -116,6 +125,7 @@ export function encodePathSegments(value: string): string {
 function buildAcceptanceConfig(): AcceptanceConfig {
   const profile = normalizeProfile(readOption('profile') ?? envOption('ACCEPTANCE_PROFILE'))
   const target = normalizeTarget(readOption('target') ?? envOption('ACCEPTANCE_TARGET'))
+  const cdnVersion = normalizeCdnVersion(envOption('ACCEPTANCE_CDN_VERSION'))
   const explicitBaseUrl = readOption('base-url') ?? envOption('ACCEPTANCE_BASE_URL')
   const defaultBaseUrl = target === 'local' ? 'http://127.0.0.1:5000' : undefined
   if (!explicitBaseUrl && !defaultBaseUrl) {
@@ -183,12 +193,17 @@ function buildAcceptanceConfig(): AcceptanceConfig {
         profile === 'wire' ||
         profile === 'full',
     },
+    cdnVersion,
     forcePathStyle: boolOptionDefaultTrue(
       's3-force-path-style',
       envOption('ACCEPTANCE_S3_FORCE_PATH_STYLE')
     ),
     forwardedHost: optionalTrim(
       readOption('x-forwarded-host') ?? envOption('ACCEPTANCE_X_FORWARDED_HOST')
+    ),
+    imgProxyDevelopmentErrorsMode: boolOptionDefaultTrue(
+      'imgproxy-development-errors-mode',
+      envOption('ACCEPTANCE_IMGPROXY_DEVELOPMENT_ERRORS_MODE')
     ),
     profile,
     region: readOption('region') ?? envOption('ACCEPTANCE_REGION') ?? 'us-east-1',
@@ -203,6 +218,11 @@ function buildAcceptanceConfig(): AcceptanceConfig {
     s3Endpoint,
     s3SecretAccessKey: envOption('ACCEPTANCE_S3_SECRET_ACCESS_KEY'),
     serviceKey: envOption('ACCEPTANCE_SERVICE_KEY'),
+    storageFileBackendPath: envOption('STORAGE_FILE_BACKEND_PATH'),
+    storageS3Bucket: envOption('STORAGE_S3_BUCKET'),
+    storageS3Endpoint: envOption('STORAGE_S3_ENDPOINT'),
+    storageS3ForcePathStyle: envOption('STORAGE_S3_FORCE_PATH_STYLE') === 'true',
+    storageS3Region: envOption('STORAGE_S3_REGION') ?? 'us-east-1',
     storageBackend,
     supportsPathEdges:
       target === 'local' && storageBackend !== undefined && storageBackend !== 's3',
@@ -213,6 +233,8 @@ function buildAcceptanceConfig(): AcceptanceConfig {
       envOption('ACCEPTANCE_TLS_REJECT_UNAUTHORIZED')
     ),
     tusEndpoint,
+    usageLedgerUrl: envOption('ACCEPTANCE_USAGE_LEDGER_URL'),
+    usagePrefix: envOption('ACCEPTANCE_USAGE_PREFIX'),
     vectorBucketProvider,
   }
 
@@ -253,6 +275,14 @@ function isAcceptanceProfile(value: string | undefined): value is AcceptanceProf
 
 function normalizeTarget(value: string | undefined): AcceptanceConfig['target'] {
   return value === 'remote' ? 'remote' : 'local'
+}
+
+function normalizeCdnVersion(value: string | undefined): AcceptanceConfig['cdnVersion'] {
+  const normalized = optionalLower(value)?.replace(/^v/, '')
+  if (normalized === undefined || normalized === '1') return '1'
+  if (normalized === '2') return '2'
+
+  throw new Error(`Unsupported ACCEPTANCE_CDN_VERSION: ${value} (expected 1, 2, v1 or v2)`)
 }
 
 function normalizeVectorBucketProvider(value: string | undefined): AcceptanceVectorBucketProvider {

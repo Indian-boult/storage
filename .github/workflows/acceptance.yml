@@ -58,7 +58,8 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     env:
-      POSTGRES_VERSION: "13"
+      # Oldest supported PostgreSQL version, same as the default in ci.yml.
+      POSTGRES_VERSION: "15"
     strategy:
       fail-fast: false
       matrix:
@@ -168,6 +169,7 @@ jobs:
           ACCEPTANCE_ENABLE_VECTOR: ${{ vars.ACCEPTANCE_ENABLE_VECTOR }}
           ACCEPTANCE_ENABLE_VERSIONING: ${{ vars.ACCEPTANCE_ENABLE_VERSIONING }}
           ACCEPTANCE_ENABLE_WIRE: ${{ vars.ACCEPTANCE_ENABLE_WIRE }}
+          ACCEPTANCE_IMGPROXY_DEVELOPMENT_ERRORS_MODE: ${{ vars.ACCEPTANCE_IMGPROXY_DEVELOPMENT_ERRORS_MODE }}
           ACCEPTANCE_PROFILE: ${{ inputs.profile }}
           ACCEPTANCE_REGION: ${{ vars.ACCEPTANCE_REGION || secrets.ACCEPTANCE_REGION }}
           ACCEPTANCE_RESOURCE_PREFIX: ${{ vars.ACCEPTANCE_RESOURCE_PREFIX || secrets.ACCEPTANCE_RESOURCE_PREFIX }}

@@ -168,7 +168,7 @@ export class JWKSManagerStorePg implements JWKSManagerStore<DatabaseTransaction>
     const result = await db.query<JWKStoreItem>(
       {
         text: `
-          SELECT id, kind, content, active
+          SELECT id, kind, content, active, created_at AS "createdAt"
           FROM tenants_jwks
           WHERE tenant_id = $1
             AND id = $2
@@ -216,7 +216,7 @@ export class JWKSManagerStorePg implements JWKSManagerStore<DatabaseTransaction>
     const result = await db.query<JWKStoreItem>(
       {
         text: `
-          SELECT id, kind, content, active
+          SELECT id, kind, content, active, created_at AS "createdAt"
           FROM tenants_jwks
           WHERE tenant_id = $1
             AND active = true
@@ -235,7 +235,43 @@ export class JWKSManagerStorePg implements JWKSManagerStore<DatabaseTransaction>
     const result = await db.query<JWKStoreItem>(
       {
         text: `
-          SELECT id, kind, content, active
+          SELECT id, kind, content, active, created_at AS "createdAt"
+          FROM tenants_jwks
+          WHERE tenant_id = $1
+          ORDER BY created_at ASC, id ASC
+        `,
+        values: [tenantId],
+      },
+      { signal: AbortSignal.timeout(multitenantDatabaseQueryTimeout) }
+    )
+
+    return result.rows
+  }
+
+  async deleteInactive(tenantId: string, id: string, trx?: DatabaseTransaction): Promise<boolean> {
+    const db = trx || this.db
+    const result = await db.query(
+      {
+        text: `
+          DELETE FROM tenants_jwks
+          WHERE id = $1
+            AND tenant_id = $2
+            AND active = false
+        `,
+        values: [id, tenantId],
+      },
+      { signal: AbortSignal.timeout(multitenantDatabaseQueryTimeout) }
+    )
+
+    return Boolean(result.rowCount && result.rowCount > 0)
+  }
+
+  async count(tenantId: string, trx?: DatabaseTransaction): Promise<number> {
+    const db = trx || this.db
+    const result = await db.query<{ count: number }>(
+      {
+        text: `
+          SELECT COUNT(id)::int AS count
           FROM tenants_jwks
           WHERE tenant_id = $1
         `,
@@ -244,7 +280,7 @@ export class JWKSManagerStorePg implements JWKSManagerStore<DatabaseTransaction>
       { signal: AbortSignal.timeout(multitenantDatabaseQueryTimeout) }
     )
 
-    return result.rows
+    return result.rows[0]?.count || 0
   }
 
   async listTenantsWithoutKindPaginated(

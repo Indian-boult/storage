@@ -1,8 +1,14 @@
 import { MultipartFields } from '@fastify/multipart'
 import { ERRORS } from '@internal/errors'
+import { parseExpiresHeader } from '@internal/http/expires'
 import { ByteCounterStream } from '@internal/streams'
 import { MAX_PART_SIZE, S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
-import { fileUploadFromRequest, getStandardMaxFileSizeLimit } from '@storage/uploader'
+import {
+  createUploadBodyProxy,
+  fileUploadFromRequest,
+  getStandardMaxFileSizeLimit,
+} from '@storage/uploader'
+import type { FastifyRequest } from 'fastify'
 import stream, { Readable, Transform } from 'stream'
 import { pipeline } from 'stream/promises'
 import { ROUTE_OPERATIONS } from '../../operations'
@@ -36,6 +42,7 @@ const PutObjectInput = {
       'content-disposition': { type: 'string' },
       'content-encoding': { type: 'string' },
       expires: { type: 'string' },
+      'if-none-match': { type: 'string' },
     },
   },
 } as const
@@ -65,29 +72,66 @@ function withReadableStreamHandler<T>(
   }
 }
 
+async function runSingleStagePipeline<T>(
+  source: Readable,
+  dest: ReturnType<typeof withReadableStreamHandler<T>>,
+  signal: AbortSignal
+): Promise<T> {
+  const controller = new AbortController()
+  const onSignalAbort = () => controller.abort(signal.reason)
+  const onPrematureClose = () => {
+    // Abort only on errorless premature close so errored teardowns keep their original error.
+    if (!source.readableEnded && !source.errored) {
+      controller.abort()
+    }
+  }
+
+  if (signal.aborted) {
+    controller.abort(signal.reason)
+  } else {
+    signal.addEventListener('abort', onSignalAbort, { once: true })
+  }
+  source.once('close', onPrematureClose)
+
+  try {
+    return await pipeline(source, dest, { signal: controller.signal })
+  } finally {
+    source.off('close', onPrematureClose)
+    signal.removeEventListener('abort', onSignalAbort)
+  }
+}
+
 function pipelineWithOptionalStreamingSignature<T>(
   body: PipelineBody,
+  rawBody: FastifyRequest['raw'],
   limit: number,
   streamingSignatureV4: Transform | undefined,
   declaredContentLength: number | undefined,
   handler: (fileStream: Readable, signal: AbortSignal | undefined) => Promise<T>,
   signal: AbortSignal
 ) {
+  const dest = withReadableStreamHandler(handler)
+
   if (streamingSignatureV4) {
     if (declaredContentLength === undefined) throw ERRORS.MissingContentLength()
     if (declaredContentLength > limit) throw ERRORS.EntityTooLarge()
-    return pipeline(
-      body,
-      streamingSignatureV4,
-      new ByteCounterStream(declaredContentLength, declaredContentLength),
-      withReadableStreamHandler(handler),
-      { signal }
+    const byteCounter = new ByteCounterStream(declaredContentLength, declaredContentLength)
+    return body === rawBody
+      ? pipeline(createUploadBodyProxy(rawBody, streamingSignatureV4), byteCounter, dest, {
+          signal,
+        })
+      : pipeline(body, streamingSignatureV4, byteCounter, dest, { signal })
+  }
+
+  if (body === rawBody) {
+    return runSingleStagePipeline(
+      createUploadBodyProxy(rawBody, new ByteCounterStream(limit)),
+      dest,
+      signal
     )
   }
 
-  return pipeline(body, new ByteCounterStream(limit), withReadableStreamHandler(handler), {
-    signal,
-  })
+  return pipeline(body, new ByteCounterStream(limit), dest, { signal })
 }
 
 export default function PutObject(s3Router: S3Router) {
@@ -115,6 +159,7 @@ export default function PutObject(s3Router: S3Router) {
       const uploadRequest = await fileUploadFromRequest(ctx.req, {
         objectName: key,
         allowedMimeTypes: [],
+        bodyProxy: 'none',
       })
 
       // We don't trust the params.Bucket sent from the client
@@ -128,6 +173,7 @@ export default function PutObject(s3Router: S3Router) {
 
       return pipelineWithOptionalStreamingSignature(
         uploadRequest.body,
+        ctx.req.raw,
         MAX_PART_SIZE,
         ctx.req.streamingSignatureV4,
         contentLength,
@@ -186,10 +232,12 @@ export default function PutObject(s3Router: S3Router) {
         objectName: key,
         allowedMimeTypes: bucket.allowed_mime_types || [],
         fileSizeLimit: bucket.file_size_limit || undefined,
+        bodyProxy: 'none',
       })
 
       return pipelineWithOptionalStreamingSignature(
         uploadRequest.body,
+        ctx.req.raw,
         uploadRequest.maxFileSize,
         ctx.req.streamingSignatureV4,
         contentLength,
@@ -202,8 +250,9 @@ export default function PutObject(s3Router: S3Router) {
               CacheControl: uploadRequest.cacheControl,
               ContentType: uploadRequest.mimeType,
               ContentLength: uploadRequest.contentLength,
-              Expires: req.Headers?.['expires'] ? new Date(req.Headers?.['expires']) : undefined,
+              Expires: parseExpiresHeader(req.Headers?.['expires']),
               ContentEncoding: req.Headers?.['content-encoding'],
+              IfNoneMatch: req.Headers?.['if-none-match'],
               Metadata: metadata,
             },
             {
@@ -249,7 +298,7 @@ export default function PutObject(s3Router: S3Router) {
         sizeRange?.min
       )
 
-      return pipeline(file.file, byteLimit, async (fileStream) => {
+      const upload = await pipeline(file.file, byteLimit, async (fileStream) => {
         return s3Protocol.putObject(
           {
             Body: fileStream as stream.Readable,
@@ -257,15 +306,45 @@ export default function PutObject(s3Router: S3Router) {
             Key: fieldsObject.key as string,
             CacheControl: fieldsObject['cache-control'] as string,
             ContentType: fieldsObject['content-type'] as string,
-            Expires: expiresField ? new Date(expiresField) : undefined,
+            Expires: parseExpiresHeader(expiresField),
             ContentEncoding: fieldsObject['content-encoding'] as string,
             Metadata: metadata,
           },
           { signal: ctx.signals.body, isTruncated: () => file.file.truncated }
         )
       })
+
+      return postObjectResponse(upload, req.Params.Bucket, fieldsObject)
     }
   )
+}
+
+// S3 answers a POST upload with 204 and an empty body unless success_action_status
+// asks for 200, or for 201 with a PostResponse document.
+// https://docs.aws.amazon.com/AmazonS3/latest/developerguide/RESTObjectPOST.html
+function postObjectResponse(
+  upload: Awaited<ReturnType<S3ProtocolHandler['putObject']>>,
+  bucket: string,
+  fields: Record<string, string>
+) {
+  const status = fields.success_action_status
+
+  if (status === '201') {
+    return {
+      statusCode: 201,
+      headers: upload.headers,
+      responseBody: {
+        PostResponse: {
+          Location: `${bucket}/${fields.key}`,
+          Bucket: bucket,
+          Key: fields.key,
+          ETag: upload.headers.etag,
+        },
+      },
+    }
+  }
+
+  return { statusCode: status === '200' ? 200 : 204, headers: upload.headers }
 }
 
 function fieldsToObject(fields: MultipartFields) {

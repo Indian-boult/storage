@@ -1,5 +1,5 @@
 import { MultipartFile, MultipartValue } from '@fastify/multipart'
-import { isJwtToken, signJWT, verifyJWT } from '@internal/auth'
+import { isJwtToken, signJWT, verifyJWT, verifyJWTWithCache } from '@internal/auth'
 import { getJwtSecret, getTenantConfig, s3CredentialsManager } from '@internal/database'
 import { ERRORS } from '@internal/errors'
 import { ByteCounterStream } from '@internal/streams'
@@ -8,6 +8,8 @@ import { ClientSignature, SignatureV4, SignatureV4Service } from '@storage/proto
 import { getContentLengthRange, parsePolicy } from '@storage/protocols/s3/policy'
 import {
   ChunkSignatureV4Parser,
+  MAX_SIGNED_STREAMING_CHUNK_SIZE,
+  MAX_UNSIGNED_STREAMING_CHUNK_SIZE,
   V4StreamingAlgorithm,
 } from '@storage/protocols/s3/signature-v4-stream'
 import { FastifyInstance, FastifyRequest } from 'fastify'
@@ -21,6 +23,7 @@ const {
   serviceKeyAsync,
   storageS3Region,
   isMultitenant,
+  jwtCachingEnabled,
   requestAllowXForwardedPrefix,
   s3ProtocolPrefix,
   s3ProtocolAllowForwardedHeader,
@@ -221,7 +224,9 @@ async function authorizeRequestSignV4(
     request.jwtPayload = claims
     request.owner = claims.sub
   } else {
-    const payload = await verifyJWT(token, jwtSecret, jwks)
+    const payload = await (jwtCachingEnabled
+      ? verifyJWTWithCache(token, jwtSecret, jwks || null, request.tenantId)
+      : verifyJWT(token, jwtSecret, jwks || null, request.tenantId))
     request.isAuthenticated = true
     request.jwt = token
     request.jwtPayload = payload
@@ -398,7 +403,10 @@ function createStreamingSignatureV4Parser(opts: CreateSignatureV3ParserOpts) {
   const trailers = opts.trailers
 
   const chunkedSignatureV4 = new ChunkSignatureV4Parser({
-    maxChunkSize: 8 * 1024 * 1024,
+    maxChunkSize:
+      algorithm === 'STREAMING-UNSIGNED-PAYLOAD-TRAILER'
+        ? MAX_UNSIGNED_STREAMING_CHUNK_SIZE
+        : MAX_SIGNED_STREAMING_CHUNK_SIZE,
     maxHeaderLength: 256,
     streamingAlgorithm: algorithm,
     trailerHeaderNames: trailers?.split(','),

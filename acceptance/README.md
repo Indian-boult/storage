@@ -66,7 +66,10 @@ capability gates, and resource naming.
 
 Managed local runs start a lightweight in-process CDN purge stub when
 `ACCEPTANCE_ENABLE_CDN=true` and the server env does not already set `CDN_PURGE_ENDPOINT_URL`.
-Admin acceptance is enabled in the sample runner env, but it still requires a multitenant server
+They also start an in-process usage ledger stub standing in for Logflare, so a per-test `afterEach`
+and a final `globalTeardown` can verify the server's `[Lifecycle]` log totals against actual
+backend bytes; set `ACCEPTANCE_ENABLE_USAGE_CHECKSUM=false` to opt out. Admin acceptance is enabled in the
+sample runner env, but it still requires a multitenant server
 because the admin app is not started for single-tenant local runs. Managed single-tenant runs disable
 admin acceptance automatically; managed multitenant runs populate the admin URL and API key from the
 server env. Local CI enables admin only for multitenant matrix entries and enables pg-boss there so
@@ -153,7 +156,10 @@ secrets as environment secrets.
 | `ACCEPTANCE_ADMIN_RETURN_TENANT_SENSITIVE_DATA` | Whether the admin API returns sensitive tenant fields (keys, database URL). Defaults to `true`.                                                                                                                     |
 | `ACCEPTANCE_ADMIN_DATABASE_URL_OVERRIDE`        | Database URL to provision tenants with when sensitive tenant data isn't returned (see above).                                                                                                                       |
 | `ACCEPTANCE_ENABLE_CDN`                         | Enables CDN purge tests. Managed local runs provide a purge stub by default.                                                                                                                                        |
+| `ACCEPTANCE_CDN_VERSION`                        | Smart CDN version of the target, `1` (default) or `2`. Selects V2-specific expectations and timing.                                                                                                                 |
+| `ACCEPTANCE_ENABLE_USAGE_CHECKSUM`              | Set to `false` to disable the managed-local usage ledger stub and its checksum checks.                                                                                                                              |
 | `ACCEPTANCE_ENABLE_RENDER`                      | Enables image transformation tests.                                                                                                                                                                                 |
+| `ACCEPTANCE_IMGPROXY_DEVELOPMENT_ERRORS_MODE`   | Whether target imgproxy runs with `IMGPROXY_DEVELOPMENT_ERRORS_MODE=true`. Defaults to `true`; set to `false` when imgproxy v4 runs without dev errors so invalid HEIF probes expect `500` instead of `400`.        |
 | `ACCEPTANCE_ENABLE_RLS_SETUP`                   | Enables RLS tests; requires service, anon, authenticated keys and bucket/prefix policy resources.                                                                                                                   |
 | `ACCEPTANCE_ENABLE_VECTOR`                      | Enables vector bucket API tests. Requires local pgvector or a configured S3 Vectors target.                                                                                                                         |
 | `ACCEPTANCE_ENABLE_VERSIONING`                  | Enables object versioning and lifecycle configuration tests. Requires `STORAGE_VERSIONING_ENABLED=true` or the multitenant tenant's `objectVersioning` feature; lifecycle configuration also requires migration 79. |
@@ -187,6 +193,10 @@ Repeated destructive runs against a shared target can leave behind buckets from 
 The script `acceptance/scripts/reset-project.ts` wipes every storage, analytics (Iceberg), and vector bucket
 in the target project so the next run starts clean. It preserves `ACCEPTANCE_RLS_BUCKET` (emptying its contents
 but not deleting the bucket, since it carries hand-configured RLS policies the suite can't recreate).
+
+When `ACCEPTANCE_ADMIN_URL` and `ACCEPTANCE_ADMIN_API_KEY` are set, it also deletes the tenant's leftover
+url-signing keys (standby/inactive keys from crashed rotation runs) and `acceptance-*` kind jwks. The active
+signing key and any other jwk kind are kept. Without admin config this step is skipped.
 
 The script reads the same `ACCEPTANCE_*` variables as the rest of the suite and does not load an
 env file itself, so run it with `tsx --env-file`:

@@ -1,4 +1,4 @@
-import { GetObjectAttributesCommand, S3Client } from '@aws-sdk/client-s3'
+import { GetBucketLocationCommand, GetObjectAttributesCommand, S3Client } from '@aws-sdk/client-s3'
 import { ErrorCode } from '@internal/errors'
 import fastifyPlugin from 'fastify-plugin'
 import { vi } from 'vitest'
@@ -42,7 +42,8 @@ describe('S3 routes', () => {
   })
 
   it('continues to downstream S3 hooks when the tenant feature is enabled', async () => {
-    const { app, downstreamHookMock, tenantHasFeatureMock } = await buildApp(true)
+    const { app, downstreamHookMock, icebergRestCatalogMock, tenantHasFeatureMock } =
+      await buildApp(true)
 
     try {
       const response = await app.inject({
@@ -57,6 +58,7 @@ describe('S3 routes', () => {
       expect(response.statusCode).toBe(204)
       expect(tenantHasFeatureMock).toHaveBeenCalledWith('tenant-a', 's3Protocol')
       expect(downstreamHookMock).toHaveBeenCalledOnce()
+      expect(icebergRestCatalogMock).not.toHaveBeenCalled()
     } finally {
       await app.close()
     }
@@ -86,6 +88,31 @@ describe('S3 routes', () => {
           '</Error>'
       )
     } finally {
+      await app.close()
+    }
+  })
+
+  it.each([
+    { region: 'us-east-1', location: undefined },
+    { region: 'us-west-2', location: 'us-west-2' },
+  ])('returns the S3 location constraint for $region', async ({ region, location }) => {
+    const { app } = await buildApp(true, {
+      runHandler: true,
+      storage: { findBucket: vi.fn().mockResolvedValue({ id: 'bucket' }) },
+      storageS3Region: region,
+    })
+    const endpoint = await app.listen({ port: 0, host: '127.0.0.1' })
+    const client = new S3Client({
+      endpoint: `${endpoint}/s3`,
+      forcePathStyle: true,
+      region,
+      credentials: { accessKeyId: 'key', secretAccessKey: 'secret' },
+    })
+    try {
+      const result = await client.send(new GetBucketLocationCommand({ Bucket: 'bucket' }))
+      expect(result.LocationConstraint).toBe(location)
+    } finally {
+      client.destroy()
       await app.close()
     }
   })
@@ -172,11 +199,102 @@ describe('S3 routes', () => {
       await app.close()
     }
   })
+
+  describe('POST success_action_status', () => {
+    async function injectPostUpload(fields: Record<string, string>) {
+      const { app } = await buildApp(true, {
+        runHandler: true,
+        isMultitenant: false,
+        parseMultipart: true,
+        storage: {
+          asSuperUser: () => ({
+            findBucket: vi.fn().mockResolvedValue({ id: 'bucket', file_size_limit: 1024 }),
+          }),
+        },
+      })
+      const { S3ProtocolHandler } = await import('@storage/protocols/s3/s3-handler')
+      vi.spyOn(S3ProtocolHandler.prototype, 'putObject').mockImplementation(async ({ Body }) => {
+        for await (const _chunk of Body as AsyncIterable<unknown>) {
+          // drain upload stream
+        }
+        return { headers: { etag: '"test-etag"' } }
+      })
+
+      try {
+        const form = new FormData()
+        for (const [name, value] of Object.entries(fields)) {
+          form.set(name, value)
+        }
+        form.set('file', new Blob(['payload']), 'test.jpg')
+        const request = new Request('http://localhost/s3/bucket', { method: 'POST', body: form })
+
+        return await app.inject({
+          method: 'POST',
+          url: '/s3/bucket',
+          headers: { 'content-type': request.headers.get('content-type')! },
+          payload: Buffer.from(await request.arrayBuffer()),
+        })
+      } finally {
+        await app.close()
+      }
+    }
+
+    it.each([
+      { label: 'omitted', status: undefined, expected: 204 },
+      { label: '200', status: '200', expected: 200 },
+      { label: '204', status: '204', expected: 204 },
+      { label: '202', status: '202', expected: 204 },
+      { label: 'empty', status: '', expected: 204 },
+      { label: 'padded 201', status: ' 201 ', expected: 204 },
+    ])('returns empty $expected response when $label', async ({ status, expected }) => {
+      const fields: Record<string, string> = { key: 'folder/test.jpg' }
+      if (status !== undefined) {
+        fields.success_action_status = status
+      }
+
+      const response = await injectPostUpload(fields)
+
+      expect(response.statusCode).toBe(expected)
+      expect(response.headers.etag).toBe('"test-etag"')
+      expect(response.headers['content-type']).toBeUndefined()
+      expect(response.payload).toBe('')
+    })
+
+    it.each(['success_action_status', 'Success_Action_Status'])(
+      'returns XML PostResponse for %s=201',
+      async (fieldName) => {
+        const response = await injectPostUpload({
+          key: 'folder/a & b.jpg',
+          [fieldName]: '201',
+        })
+
+        expect(response.statusCode).toBe(201)
+        expect(response.headers['content-type']).toContain('application/xml')
+        expect(response.headers.etag).toBe('"test-etag"')
+        expect(response.payload).toBe(
+          '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+            '<PostResponse xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
+            '<Location>bucket/folder/a &amp; b.jpg</Location>' +
+            '<Bucket>bucket</Bucket>' +
+            '<Key>folder/a &amp; b.jpg</Key>' +
+            '<ETag>"test-etag"</ETag>' +
+            '</PostResponse>'
+        )
+      }
+    )
+  })
 })
 
 async function buildApp(
   hasFeature: boolean,
-  options: { runHandler?: boolean; signedHeaders?: string[]; storage?: unknown } = {}
+  options: {
+    runHandler?: boolean
+    isMultitenant?: boolean
+    parseMultipart?: boolean
+    signedHeaders?: string[]
+    storage?: unknown
+    storageS3Region?: string
+  } = {}
 ) {
   const tenantHasFeatureMock = vi.fn().mockResolvedValue(hasFeature)
   const downstreamHookMock = vi.fn()
@@ -193,6 +311,17 @@ async function buildApp(
         return reply.status(204).send()
       }
     })
+    if (options.parseMultipart) {
+      fastify.addHook('preHandler', async (request) => {
+        if (request.isMultipart()) {
+          const data = await request.file()
+          if (data?.fields) {
+            data.fields = { ...data.fields }
+          }
+          request.multiPartFileStream = data
+        }
+      })
+    }
   })
 
   vi.doMock('../../../config', async (importOriginal) => {
@@ -200,10 +329,11 @@ async function buildApp(
 
     return {
       ...actual,
-      getConfig: (options?: Parameters<typeof actual.getConfig>[0]) => ({
-        ...actual.getConfig(options),
-        isMultitenant: true,
+      getConfig: (configOptions?: Parameters<typeof actual.getConfig>[0]) => ({
+        ...actual.getConfig(configOptions),
+        isMultitenant: options.isMultitenant ?? true,
         s3ProtocolEnabled: true,
+        ...(options.storageS3Region !== undefined && { storageS3Region: options.storageS3Region }),
       }),
     }
   })
@@ -215,6 +345,8 @@ async function buildApp(
       tenantHasFeature: tenantHasFeatureMock,
     }
   })
+  const icebergRestCatalogMock = vi.fn(noopPlugin)
+
   vi.doMock('../../plugins', async () => {
     const [{ requireTenantFeature }, { xmlParser }] = await Promise.all([
       import('../../plugins/tenant-feature'),
@@ -225,7 +357,7 @@ async function buildApp(
       db: noopPlugin,
       detectS3IcebergBucket: noopPlugin,
       enforceJwtRole: noopPlugin,
-      icebergRestCatalog: noopPlugin,
+      icebergRestCatalog: icebergRestCatalogMock,
       requireTenantFeature,
       signatureV4: downstreamPlugin,
       storage: noopPlugin,
@@ -240,12 +372,18 @@ async function buildApp(
   app.addHook('onRequest', (request, _reply, done) => {
     request.tenantId = 'tenant-a'
     if (options.storage) request.storage = options.storage as typeof request.storage
+    if (options.parseMultipart) {
+      request.signals = {
+        body: new AbortController(),
+        response: new AbortController(),
+      } as typeof request.signals
+    }
     done()
   })
   await app.register(routes, { prefix: '/s3' })
   await app.ready()
 
-  return { app, downstreamHookMock, tenantHasFeatureMock }
+  return { app, downstreamHookMock, icebergRestCatalogMock, tenantHasFeatureMock }
 }
 
 describe('S3 signed-header route-selector gate', () => {

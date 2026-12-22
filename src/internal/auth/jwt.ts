@@ -10,6 +10,7 @@ import {
 import { ERRORS } from '@internal/errors'
 import {
   type CryptoKey,
+  decodeJwt,
   exportJWK,
   generateKeyPair,
   generateSecret,
@@ -377,6 +378,77 @@ function getJWTVerificationKey(secret: string, jwks: JwksConfig | null): JWTVeri
   return (header: JWTHeaderParameters) => findJWKFromHeader(header, secret, jwks)
 }
 
+function getExpectedKtyForAlg(alg: string): JwksConfigKey['kty'] {
+  if (JWT_HMAC_ALGOS.includes(alg)) {
+    return 'oct'
+  }
+  if (JWT_RSA_ALGOS.includes(alg)) {
+    return 'RSA'
+  }
+  if (JWT_ECC_ALGOS.includes(alg)) {
+    return 'EC'
+  }
+  if (JWT_ED_ALGOS.includes(alg)) {
+    return 'OKP'
+  }
+  throw ERRORS.AccessDenied(`Unsupported JWT algorithm "${alg}"`)
+}
+
+async function findUrlSigningJWKFromHeader(
+  header: JWTHeaderParameters,
+  secret: string,
+  jwks: JwksConfig | null
+) {
+  if (header.kid === undefined) {
+    if (header.alg !== jwtAlgorithm) {
+      throw ERRORS.AccessDenied(
+        `JWT algorithm "${header.alg}" is not allowed without a key identifier`
+      )
+    }
+    return getPreparedJWTVerificationKey(secret, header.alg)
+  }
+
+  if (typeof header.kid !== 'string' || header.kid.length === 0) {
+    throw ERRORS.AccessDenied('Invalid JWT key identifier')
+  }
+
+  if (!jwks?.keys?.length) {
+    throw ERRORS.AccessDenied('No URL signing JWKS configured')
+  }
+
+  const kty = getExpectedKtyForAlg(header.alg)
+
+  let mismatchedJwk: JwksConfigKey | undefined
+  const jwk = jwks.keys.find((key) => {
+    if (
+      typeof key.kid !== 'string' ||
+      key.kid.length === 0 ||
+      !kidsMatch(key.kid, header.kid) ||
+      key.kty !== kty ||
+      (kty === 'oct' && !key.k)
+    ) {
+      return false
+    }
+    if (key.alg !== undefined && key.alg !== header.alg) {
+      mismatchedJwk ??= key
+      return false
+    }
+    return true
+  })
+
+  if (!jwk && mismatchedJwk) {
+    throw ERRORS.AccessDenied(
+      `JWT algorithm "${header.alg}" does not match JWK algorithm "${mismatchedJwk.alg}"`
+    )
+  }
+
+  if (!jwk) {
+    throw ERRORS.AccessDenied('No matching URL signing JWK found')
+  }
+
+  return getPreparedJWTVerificationKey(jwk, header.alg)
+}
+
 function getJWTAlgorithms(jwks: JwksConfig | null) {
   if (!jwks?.keys?.length) {
     return JWT_DEFAULT_ALGOS
@@ -436,31 +508,58 @@ function getJWTCacheKey(token: string, secret: string, jwks?: JwksConfig | null)
 
 export const JWT_CACHE_TTL_RESOLUTION_MS = 5000 // 5 seconds
 
-const jwtCache = createLruCache<string, JWTPayload>(JWT_CACHE_NAME, {
+const jwtCache = createLruCache<string, true>(JWT_CACHE_NAME, {
   max: caches.jwt.maxEntries,
   ttlResolution: JWT_CACHE_TTL_RESOLUTION_MS,
   purgeStaleIntervalMs: DEFAULT_CACHE_PURGE_STALE_INTERVAL_MS,
 })
 
+export const VERCEL_OIDC_ISSUER_PREFIX = 'https://integrations.vercel.com/'
+
 /**
- * Verifies if a JWT is valid and caches the payload
+ * Vercel Marketplace OIDC tokens are signed with one key that is shared by every
+ * installation, so a valid signature does not prove the token was issued for this
+ * tenant. Such tokens must carry the tenant's project ref as their subject.
+ */
+function assertIssuerTenantBinding(payload: JWTPayload, tenantId?: string) {
+  if (typeof payload.iss !== 'string' || !payload.iss.startsWith(VERCEL_OIDC_ISSUER_PREFIX)) {
+    return
+  }
+
+  if (!tenantId || payload.sub !== tenantId) {
+    throw ERRORS.AccessDenied('JWT subject does not match the tenant')
+  }
+}
+
+/**
+ * Verifies if a JWT is valid and caches that the exact token was verified
  * for the duration of the token's expiration time
  * @param token
  * @param secret
  * @param jwks
+ * @param tenantId
  */
 export async function verifyJWTWithCache(
   token: string,
   secret: string,
-  jwks?: JwksConfig | null
+  jwks?: JwksConfig | null,
+  tenantId?: string
 ): Promise<JWTPayload> {
   const cacheKey = getJWTCacheKey(token, secret, jwks)
-  const cachedPayload = jwtCache.get(cacheKey)
-  if (cachedPayload && cachedPayload.exp && cachedPayload.exp * 1000 > Date.now()) {
-    return Promise.resolve(cachedPayload)
+  if (jwtCache.get(cacheKey)) {
+    const payload = decodeJwt(token)
+    const now = Date.now()
+    if (
+      payload.exp! * 1000 > now &&
+      (payload.nbf === undefined || payload.nbf <= Math.floor(now / 1000))
+    ) {
+      assertIssuerTenantBinding(payload, tenantId)
+      return payload
+    }
+    jwtCache.delete(cacheKey)
   }
 
-  const payload = await verifyJWT(token, secret, jwks)
+  const payload = await verifyJWT(token, secret, jwks, tenantId)
   if (!payload.exp) {
     return payload
   }
@@ -468,7 +567,7 @@ export async function verifyJWTWithCache(
   const remainingTtl = payload.exp * 1000 - Date.now()
   const ttl = caches.jwt.ttlMs ? Math.min(remainingTtl, caches.jwt.ttlMs) : remainingTtl
   if (ttl > 0) {
-    jwtCache.set(cacheKey, payload, { ttl })
+    jwtCache.set(cacheKey, true, { ttl })
   }
   return payload
 }
@@ -478,17 +577,49 @@ export async function verifyJWTWithCache(
  * @param token
  * @param secret
  * @param jwks
+ * @param tenantId
  */
 export async function verifyJWT<T>(
   token: string,
   secret: string,
-  jwks?: JwksConfig | null
+  jwks?: JwksConfig | null,
+  tenantId?: string
 ): Promise<JWTPayload & T> {
+  let payload: JWTPayload & T
   try {
-    const { payload } = await jwtVerify<T>(token, getJWTVerificationKey(secret, jwks || null), {
+    const result = await jwtVerify<T>(token, getJWTVerificationKey(secret, jwks || null), {
       algorithms: getJWTAlgorithms(jwks || null),
     })
-    return payload
+    payload = result.payload
+  } catch (e) {
+    const err = e as Error
+    throw ERRORS.AccessDenied(err.message, err)
+  }
+
+  assertIssuerTenantBinding(payload, tenantId)
+  return payload
+}
+
+/**
+ * Verifies a Storage-minted signed-URL or TUS JWT against only the tenant's
+ * URL-signing JWKS (for tokens with a `kid`) or the legacy static JWT secret
+ * (for tokens with no `kid`).
+ */
+export async function verifySignedUrlJWT<T>(
+  token: string,
+  secret: string,
+  urlSigningJwks?: JwksConfig | null
+): Promise<JWTPayload & T> {
+  const jwks = urlSigningJwks || null
+  try {
+    const result = await jwtVerify<T>(
+      token,
+      (header) => findUrlSigningJWKFromHeader(header, secret, jwks),
+      {
+        algorithms: getJWTAlgorithms(jwks),
+      }
+    )
+    return result.payload
   } catch (e) {
     const err = e as Error
     throw ERRORS.AccessDenied(err.message, err)

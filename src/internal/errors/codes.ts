@@ -51,6 +51,7 @@ export enum ErrorCode {
   PreconditionFailed = 'PreconditionFailed',
   S3InvalidAccessKeyId = 'InvalidAccessKeyId',
   S3MaximumCredentialsLimit = 'MaximumCredentialsLimit',
+  JwksMaximumKeysLimit = 'MaximumJwksLimit',
   InvalidChecksum = 'InvalidChecksum',
   MissingPart = 'MissingPart',
   InvalidPartOrder = 'InvalidPartOrder',
@@ -60,6 +61,8 @@ export enum ErrorCode {
   AbortedTerminate = 'AbortedTerminate',
   FeatureNotEnabled = 'FeatureNotEnabled',
   NotSupported = 'NotSupported',
+  NotImplemented = 'NotImplemented',
+  MethodNotAllowed = 'MethodNotAllowed',
   IcebergMaximumResourceLimit = 'IcebergMaximumResourceLimit',
   IcebergResourceNotEmpty = 'IcebergResourceNotEmpty',
   NoSuchCatalog = 'NoSuchCatalog',
@@ -141,6 +144,18 @@ export const ERRORS = {
       httpStatusCode: 409,
       message: `The feature ${feature} is not enabled for this resource`,
       originalError: e,
+    }),
+  NotImplemented: (subresource: string) =>
+    new StorageBackendError({
+      code: ErrorCode.NotImplemented,
+      httpStatusCode: 501,
+      message: `The ${subresource} subresource is not implemented`,
+    }),
+  MethodNotAllowed: (parameter: string) =>
+    new StorageBackendError({
+      code: ErrorCode.MethodNotAllowed,
+      httpStatusCode: 405,
+      message: `The request contains an incompatible query parameter: ${parameter}`,
     }),
   LifecycleRequiresStandardBucket: (e?: Error) =>
     new StorageBackendError({
@@ -241,7 +256,7 @@ export const ERRORS = {
   MissingContentLength: (e?: Error) =>
     new StorageBackendError({
       code: ErrorCode.MissingContentLength,
-      httpStatusCode: 400,
+      httpStatusCode: 411,
       message: e?.message || 'You must provide the Content-Length HTTP header.',
     }),
 
@@ -449,6 +464,15 @@ export const ERRORS = {
       originalError: e,
     }),
 
+  PreconditionFailed: (e?: Error) =>
+    new StorageBackendError({
+      code: ErrorCode.PreconditionFailed,
+      error: 'PreconditionFailed',
+      httpStatusCode: 412,
+      message: 'At least one of the pre-conditions you specified did not hold',
+      originalError: e,
+    }),
+
   BucketAlreadyExists: (bucket: string, e?: Error) =>
     new StorageBackendError({
       code: ErrorCode.BucketAlreadyExists,
@@ -576,6 +600,13 @@ export const ERRORS = {
       code: ErrorCode.S3MaximumCredentialsLimit,
       httpStatusCode: 400,
       message: 'You have reached the maximum number of credentials allowed',
+    }),
+
+  MaximumJwksLimit: () =>
+    new StorageBackendError({
+      code: ErrorCode.JwksMaximumKeysLimit,
+      httpStatusCode: 400,
+      message: 'You have reached the maximum number of jwks allowed',
     }),
 
   InvalidChecksum: (message: string) =>

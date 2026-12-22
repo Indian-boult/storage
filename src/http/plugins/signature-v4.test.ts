@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto'
 import { request as httpRequest } from 'node:http'
 import { type AddressInfo } from 'node:net'
 import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { crc32 } from 'node:zlib'
 import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { createPresignedPost } from '@aws-sdk/s3-presigned-post'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
@@ -8,17 +11,29 @@ import fastifyMultipart from '@fastify/multipart'
 import { Hash } from '@smithy/hash-node'
 import { HttpRequest } from '@smithy/protocol-http'
 import { SignatureV4 as AwsSignatureV4 } from '@smithy/signature-v4'
+import {
+  MAX_SIGNED_STREAMING_CHUNK_SIZE,
+  MAX_UNSIGNED_STREAMING_CHUNK_SIZE,
+} from '@storage/protocols/s3/signature-v4-stream'
 import Fastify, { type FastifyRequest } from 'fastify'
 import { vi } from 'vitest'
 import { createRawSignatureV4Signer } from '../../test/utils/signature-v4'
 
-const { configState, getJwtSecretMock, verifyJwtMock, getTenantConfigMock } = vi.hoisted(() => ({
+const {
+  configState,
+  getJwtSecretMock,
+  verifyJwtMock,
+  verifyJwtWithCacheMock,
+  getTenantConfigMock,
+} = vi.hoisted(() => ({
   configState: {
     requestAllowXForwardedPrefix: true,
     isMultitenant: false,
+    jwtCachingEnabled: false,
   },
   getJwtSecretMock: vi.fn(),
   verifyJwtMock: vi.fn(),
+  verifyJwtWithCacheMock: vi.fn(),
   getTenantConfigMock: vi.fn(),
 }))
 
@@ -26,7 +41,7 @@ vi.mock('../../config', () => ({
   getConfig: () => ({
     anonKeyAsync: Promise.resolve('anon-key'),
     isMultitenant: configState.isMultitenant,
-    jwtCachingEnabled: false,
+    jwtCachingEnabled: configState.jwtCachingEnabled,
     requestAllowXForwardedPrefix: configState.requestAllowXForwardedPrefix,
     s3ProtocolAccessKeyId: 'access-key',
     s3ProtocolAccessKeySecret: 'secret-key',
@@ -44,7 +59,7 @@ vi.mock('@internal/auth', () => ({
   isJwtToken: () => false,
   signJWT: vi.fn(),
   verifyJWT: verifyJwtMock,
-  verifyJWTWithCache: verifyJwtMock,
+  verifyJWTWithCache: verifyJwtWithCacheMock,
 }))
 
 vi.mock('@internal/database', () => ({
@@ -69,18 +84,33 @@ const signRawPath = createRawSignatureV4Signer(credentials, {
 
 async function buildApp(
   requestAllowXForwardedPrefix: boolean,
-  isMultitenant = false,
-  allowBodyHash = false,
-  bodyLimit?: number
+  {
+    isMultitenant = false,
+    allowBodyHash = false,
+    bodyLimit,
+    jwtCachingEnabled = false,
+  }: {
+    isMultitenant?: boolean
+    allowBodyHash?: boolean
+    bodyLimit?: number
+    jwtCachingEnabled?: boolean
+  } = {}
 ) {
   configState.requestAllowXForwardedPrefix = requestAllowXForwardedPrefix
   configState.isMultitenant = isMultitenant
+  configState.jwtCachingEnabled = jwtCachingEnabled
   vi.resetModules()
+  verifyJwtMock.mockReset()
+  verifyJwtWithCacheMock.mockReset()
   getJwtSecretMock.mockResolvedValue({
     secret: 'jwt-secret',
     jwks: null,
   })
   verifyJwtMock.mockResolvedValue({
+    role: 'service_role',
+    sub: 'service-user',
+  })
+  verifyJwtWithCacheMock.mockResolvedValue({
     role: 'service_role',
     sub: 'service-user',
   })
@@ -95,12 +125,17 @@ async function buildApp(
   let lastRequest: FastifyRequest | undefined
   let lastPayload: (Readable & { receivedEncodedLength?: number }) | undefined
   let capturedSignedHeaders: Set<string> | undefined
+  let decodedUploadBytes = 0
+  let decodedUploadSha256: string | undefined
 
   app.decorateRequest('tenantId', 'tenant-id')
   app.addHook('onResponse', async (request) => {
     lastRequest = request
   })
   app.setErrorHandler(s3ErrorHandler)
+  app.addContentTypeParser('application/octet-stream', (_request, _payload, done) => {
+    done(null)
+  })
   app.register(xmlParser, {
     disableContentParser: true,
     responseNamespace: 'http://s3.amazonaws.com/doc/2006-03-01/',
@@ -112,6 +147,26 @@ async function buildApp(
   app.get('/:Bucket/*', async (request, reply) => {
     handled = true
     capturedSignedHeaders = request.signedHeaders
+    return reply.status(204).send()
+  })
+  app.put('/:Bucket/*', async (request, reply) => {
+    const hash = createHash('sha256')
+    decodedUploadBytes = 0
+    const consume = async (stream: AsyncIterable<Buffer>) => {
+      for await (const chunk of stream) {
+        decodedUploadBytes += chunk.length
+        hash.update(chunk)
+      }
+    }
+
+    if (request.streamingSignatureV4) {
+      await pipeline(request.raw, request.streamingSignatureV4, consume)
+    } else {
+      await pipeline(request.raw, consume)
+    }
+
+    decodedUploadSha256 = hash.digest('hex')
+    handled = true
     return reply.status(204).send()
   })
   app.post(
@@ -144,6 +199,8 @@ async function buildApp(
     requestHeaders: () => lastRequest?.headers,
     executionError: () => lastRequest?.executionError,
     getSignedHeaders: () => capturedSignedHeaders,
+    decodedUploadBytes: () => decodedUploadBytes,
+    decodedUploadSha256: () => decodedUploadSha256,
   }
 }
 
@@ -188,7 +245,7 @@ describe('SignatureV4 plugin body replay', () => {
       app,
       body: parsedBody,
       receivedEncodedLength,
-    } = await buildApp(false, false, true, 1024)
+    } = await buildApp(false, { allowBodyHash: true, bodyLimit: 1024 })
 
     try {
       const response = await app.inject({
@@ -229,7 +286,7 @@ describe('SignatureV4 plugin body replay', () => {
       const body = JSON.stringify({ value: 'object bytes' })
       const signed = await signBody(body, chunked ? null : Buffer.byteLength(body) + lengthOffset)
       const { app, wasHandled, executionError, requestHeaders, receivedEncodedLength } =
-        await buildApp(false, false, true, limit)
+        await buildApp(false, { allowBodyHash: true, bodyLimit: limit })
 
       try {
         const response = await app.inject({
@@ -619,11 +676,65 @@ describe('SignatureV4 plugin session token secrets', () => {
 
       expect(response.statusCode).toBe(204)
       expect(wasHandled()).toBe(true)
-      expect(verifyJwtMock).toHaveBeenCalledWith(sessionToken, 'jwt-secret', null)
+      expect(verifyJwtMock).toHaveBeenCalledWith(sessionToken, 'jwt-secret', null, 'tenant-id')
+      expect(verifyJwtWithCacheMock).not.toHaveBeenCalled()
     } finally {
       await app.close()
     }
   })
+
+  it.each([
+    { jwtCachingEnabled: false, label: 'disabled' },
+    { jwtCachingEnabled: true, label: 'enabled' },
+  ])(
+    'verifies a session token with the expected verifier when JWT caching is $label',
+    async ({ jwtCachingEnabled }) => {
+      const signedRequest = await signWithSessionToken('anon-key')
+      const { app, wasHandled } = await buildApp(true, { jwtCachingEnabled })
+      const expectedMock = jwtCachingEnabled ? verifyJwtWithCacheMock : verifyJwtMock
+      const unusedMock = jwtCachingEnabled ? verifyJwtMock : verifyJwtWithCacheMock
+
+      try {
+        const response = await sendRequest(app, signedRequest, internalPath)
+
+        expect(response.statusCode).toBe(204)
+        expect(wasHandled()).toBe(true)
+        expect(expectedMock).toHaveBeenCalledWith(sessionToken, 'jwt-secret', null, 'tenant-id')
+        expect(unusedMock).not.toHaveBeenCalled()
+      } finally {
+        await app.close()
+      }
+    }
+  )
+
+  it.each([
+    { jwtCachingEnabled: false, label: 'disabled' },
+    { jwtCachingEnabled: true, label: 'enabled' },
+  ])(
+    'rejects a session token request with AccessDenied when JWT verification fails and JWT caching is $label',
+    async ({ jwtCachingEnabled }) => {
+      const signedRequest = await signWithSessionToken('anon-key')
+      const { app, wasHandled } = await buildApp(true, { jwtCachingEnabled })
+      const { ERRORS } = await import('@internal/errors')
+      const expectedMock = jwtCachingEnabled ? verifyJwtWithCacheMock : verifyJwtMock
+      const unusedMock = jwtCachingEnabled ? verifyJwtMock : verifyJwtWithCacheMock
+      expectedMock.mockRejectedValueOnce(
+        ERRORS.AccessDenied('JWT subject does not match the tenant')
+      )
+
+      try {
+        const response = await sendRequest(app, signedRequest, internalPath)
+
+        expect(response.statusCode).toBe(403)
+        expect(response.body).toContain('<Code>AccessDenied</Code>')
+        expect(wasHandled()).toBe(false)
+        expect(expectedMock).toHaveBeenCalledWith(sessionToken, 'jwt-secret', null, 'tenant-id')
+        expect(unusedMock).not.toHaveBeenCalled()
+      } finally {
+        await app.close()
+      }
+    }
+  )
 
   it('rejects a session token request signed with an unknown secret', async () => {
     const signedRequest = await signWithSessionToken('unknown-secret')
@@ -643,7 +754,7 @@ describe('SignatureV4 plugin session token secrets', () => {
   it('verifies a tenantId-signed request for a tenant without an anon key', async () => {
     getTenantConfigMock.mockResolvedValue({ anonKey: undefined })
     const signedRequest = await signWithSessionToken('tenant-id')
-    const { app, wasHandled } = await buildApp(true, true)
+    const { app, wasHandled } = await buildApp(true, { isMultitenant: true })
 
     try {
       const response = await sendRequest(app, signedRequest, internalPath)
@@ -690,6 +801,144 @@ describe('SignatureV4 plugin signedHeaders decoration', () => {
       const signedHeaders = getSignedHeaders()
       expect(signedHeaders?.has('host')).toBe(true)
       expect(signedHeaders?.has('x-amz-copy-source')).toBe(false)
+    } finally {
+      await app.close()
+    }
+  })
+})
+
+async function sendStreamingPut(
+  app: ReturnType<typeof Fastify>,
+  path: string,
+  headers: Record<string, string>,
+  writeBody: (req: ReturnType<typeof httpRequest>) => void
+) {
+  const address = app.server.address() as AddressInfo
+
+  return await new Promise<{ body: string; statusCode: number | undefined }>((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port: address.port,
+        method: 'PUT',
+        path,
+        headers,
+      },
+      (response) => {
+        const chunks: Buffer[] = []
+        response.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+        response.on('end', () => {
+          resolve({
+            body: Buffer.concat(chunks).toString('utf8'),
+            statusCode: response.statusCode,
+          })
+        })
+      }
+    )
+    req.on('error', reject)
+    writeBody(req)
+  })
+}
+
+describe('SignatureV4 plugin aws-chunked chunk sizes', () => {
+  const signPut = createRawSignatureV4Signer(credentials, { method: 'PUT' })
+
+  it('accepts a single STREAMING-UNSIGNED-PAYLOAD-TRAILER chunk larger than 8 MiB', async () => {
+    const payloadSize = 9 * 1024 * 1024
+    const slice = Buffer.alloc(64 * 1024, 0x42)
+    const expectedHash = createHash('sha256')
+    let checksum = 0
+    for (let offset = 0; offset < payloadSize; offset += slice.length) {
+      const piece = slice.subarray(0, Math.min(slice.length, payloadSize - offset))
+      expectedHash.update(piece)
+      checksum = crc32(piece, checksum)
+    }
+    const crc32Bytes = Buffer.alloc(4)
+    crc32Bytes.writeUInt32BE(checksum >>> 0, 0)
+    const headerFrame = Buffer.from(`${payloadSize.toString(16)}\r\n`)
+    const footerFrame = Buffer.from(
+      `\r\n0\r\nx-amz-checksum-crc32:${crc32Bytes.toString('base64')}\r\n\r\n`
+    )
+    const signed = await signPut('/bucket/object', {
+      'content-encoding': 'aws-chunked',
+      'content-type': 'application/octet-stream',
+      'content-length': String(headerFrame.length + payloadSize + footerFrame.length),
+      'x-amz-content-sha256': 'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
+      'x-amz-decoded-content-length': String(payloadSize),
+      'x-amz-trailer': 'x-amz-checksum-crc32',
+    })
+    const { app, wasHandled, decodedUploadBytes, decodedUploadSha256 } = await buildApp(false)
+
+    try {
+      const response = await sendStreamingPut(app, '/bucket/object', signed.headers, (req) => {
+        req.write(headerFrame)
+        for (let offset = 0; offset < payloadSize; offset += slice.length) {
+          req.write(slice.subarray(0, Math.min(slice.length, payloadSize - offset)))
+        }
+        req.end(footerFrame)
+      })
+
+      expect(response.statusCode, response.body).toBe(204)
+      expect(wasHandled()).toBe(true)
+      expect(decodedUploadBytes()).toBe(payloadSize)
+      expect(decodedUploadSha256()).toBe(expectedHash.digest('hex'))
+    } finally {
+      await app.close()
+    }
+  })
+
+  it.each([
+    'STREAMING-AWS4-HMAC-SHA256-PAYLOAD',
+    'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER',
+  ] as const)('keeps the 8 MiB chunk cap for signed %s uploads', async (streamingAlgorithm) => {
+    const oversizedChunk = MAX_SIGNED_STREAMING_CHUNK_SIZE + 1
+    const signed = await signPut('/bucket/object', {
+      'content-encoding': 'aws-chunked',
+      'content-type': 'application/octet-stream',
+      'x-amz-content-sha256': streamingAlgorithm,
+      'x-amz-decoded-content-length': String(oversizedChunk),
+      ...(streamingAlgorithm.endsWith('-TRAILER') && {
+        'x-amz-trailer': 'x-amz-checksum-crc32',
+      }),
+    })
+    const { app, wasHandled } = await buildApp(false)
+
+    try {
+      const response = await sendStreamingPut(app, '/bucket/object', signed.headers, (req) => {
+        req.end(`${oversizedChunk.toString(16)};chunk-signature=${'0'.repeat(64)}\r\n`)
+      })
+
+      expect(response.statusCode, response.body).toBe(413)
+      expect(response.body).toContain('<Code>EntityTooLarge</Code>')
+      expect(response.body).toContain(`The chunk exceeded ${MAX_SIGNED_STREAMING_CHUNK_SIZE} bytes`)
+      expect(wasHandled()).toBe(false)
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('rejects an unsigned streaming chunk header exceeding MAX_UNSIGNED_STREAMING_CHUNK_SIZE with 413 EntityTooLarge', async () => {
+    const oversizedHeader = `${(MAX_UNSIGNED_STREAMING_CHUNK_SIZE + 1).toString(16)}\r\n`
+    const signed = await signPut('/bucket/object', {
+      'content-encoding': 'aws-chunked',
+      'content-type': 'application/octet-stream',
+      'x-amz-content-sha256': 'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
+      'x-amz-decoded-content-length': String(MAX_UNSIGNED_STREAMING_CHUNK_SIZE + 1),
+      'x-amz-trailer': 'x-amz-checksum-crc32',
+    })
+    const { app, wasHandled } = await buildApp(false)
+
+    try {
+      const response = await sendStreamingPut(app, '/bucket/object', signed.headers, (req) => {
+        req.end(oversizedHeader)
+      })
+
+      expect(response.statusCode, response.body).toBe(413)
+      expect(response.body).toContain('<Code>EntityTooLarge</Code>')
+      expect(response.body).toContain(
+        `The chunk exceeded ${MAX_UNSIGNED_STREAMING_CHUNK_SIZE} bytes`
+      )
+      expect(wasHandled()).toBe(false)
     } finally {
       await app.close()
     }

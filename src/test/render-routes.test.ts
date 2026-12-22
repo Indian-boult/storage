@@ -187,7 +187,7 @@ describe('image rendering routes', () => {
     expect(response.body).toBe(renderedBodyText)
     expect(S3Backend.prototype.privateAssetUrl).toHaveBeenCalledTimes(1)
     expect(getSpy).toHaveBeenCalledWith(
-      `/public/height:100/width:100/resizing_type:fill/plain/local:///${projectRoot}/data/sadcat.jpg`,
+      `/public/height:100/width:100/resizing_type:fill/plain/${encodeURIComponent(`local:///${projectRoot}/data/sadcat.jpg`)}`,
       expect.objectContaining({
         signal: expect.any(AbortSignal),
       })
@@ -267,7 +267,7 @@ describe('image rendering routes', () => {
     expect(response.statusCode).toBe(200)
     expect(S3Backend.prototype.privateAssetUrl).toHaveBeenCalledTimes(1)
     expect(getSpy).toHaveBeenCalledWith(
-      `/public/height:100/width:100/resizing_type:fill/plain/local:///${projectRoot}/data/sadcat.jpg`,
+      `/public/height:100/width:100/resizing_type:fill/plain/${encodeURIComponent(`local:///${projectRoot}/data/sadcat.jpg`)}`,
       expect.objectContaining({
         headers: {
           accept: 'image/avif,image/webp',
@@ -490,7 +490,7 @@ describe('image rendering routes', () => {
       expect(response.statusCode).toBe(200)
       expect(response.body).toBe(renderedBodyText)
       expect(getSpy).toHaveBeenCalledWith(
-        `/public/height:100/width:100/resizing_type:fill/${expectedGravity}/plain/local:///${projectRoot}/data/sadcat.jpg`,
+        `/public/height:100/width:100/resizing_type:fill/${expectedGravity}/plain/${encodeURIComponent(`local:///${projectRoot}/data/sadcat.jpg`)}`,
         expect.objectContaining({ signal: expect.any(AbortSignal) })
       )
     }
@@ -554,7 +554,7 @@ describe('image rendering routes', () => {
       expect(S3Backend.prototype.privateAssetUrl).toHaveBeenCalledTimes(1)
       const expectFormat = format === 'origin' ? '' : `/format:${format}`
       expect(getSpy).toHaveBeenCalledWith(
-        `/public/height:100/width:100/resizing_type:fill${expectFormat}/plain/local:///${projectRoot}/data/sadcat.jpg`,
+        `/public/height:100/width:100/resizing_type:fill${expectFormat}/plain/${encodeURIComponent(`local:///${projectRoot}/data/sadcat.jpg`)}`,
         expect.objectContaining({
           signal: expect.any(AbortSignal),
         })
@@ -600,7 +600,7 @@ describe('image rendering routes', () => {
     expect(response.statusCode).toBe(200)
     expect(S3Backend.prototype.privateAssetUrl).toHaveBeenCalledTimes(1)
     expect(getSpy).toHaveBeenCalledWith(
-      `/public/height:100/width:100/resizing_type:fit/plain/local:///${projectRoot}/data/sadcat.jpg`,
+      `/public/height:100/width:100/resizing_type:fit/plain/${encodeURIComponent(`local:///${projectRoot}/data/sadcat.jpg`)}`,
       expect.objectContaining({
         signal: expect.any(AbortSignal),
       })
@@ -652,7 +652,7 @@ describe('image rendering routes', () => {
       expect(response.statusCode).toBe(200)
       // Origin suppresses format negotiation; an unset format preserves it.
       expect(getSpy).toHaveBeenCalledWith(
-        `/public/height:100/width:100/resizing_type:fill/plain/local:///${projectRoot}/data/sadcat.jpg`,
+        `/public/height:100/width:100/resizing_type:fill/plain/${encodeURIComponent(`local:///${projectRoot}/data/sadcat.jpg`)}`,
         expect.objectContaining({
           headers: expectedHeaders,
           signal: expect.any(AbortSignal),
@@ -702,11 +702,65 @@ describe('image rendering routes', () => {
     expect(response.statusCode).toBe(200)
     expect(S3Backend.prototype.privateAssetUrl).toHaveBeenCalledTimes(1)
     expect(getSpy).toHaveBeenCalledWith(
-      `/public/height:100/width:100/resizing_type:fit/plain/local:///${projectRoot}/data/sadcat.jpg`,
+      `/public/height:100/width:100/resizing_type:fit/plain/${encodeURIComponent(`local:///${projectRoot}/data/sadcat.jpg`)}`,
       expect.objectContaining({
         signal: expect.any(AbortSignal),
       })
     )
+  })
+
+  it('revalidates a rendered image with 304 and rejects failing If-Match with 412', async () => {
+    const { client: testClient, get: getSpy } = createMockRendererClient()
+    vi.spyOn(ImageRenderer.prototype, 'getClient').mockReturnValue(testClient)
+    const headSpy = vi.spyOn(S3Backend.prototype, 'headObject')
+    const url = '/render/image/public/public-bucket-2/favicon.ico?width=100&height=100'
+    const accept = 'image/avif,image/webp'
+
+    const first = await appInstance.inject({
+      method: 'GET',
+      url,
+      headers: { accept },
+    })
+
+    expect(first.statusCode).toBe(200)
+    const eTag = first.headers.etag as string
+    expect(eTag).toMatch(/^W\/"abc-[\w-]{16}"$/)
+    expect(headSpy).not.toHaveBeenCalled()
+
+    vi.mocked(S3Backend.prototype.privateAssetUrl).mockClear()
+    getSpy.mockClear()
+
+    const revalidated = await appInstance.inject({
+      method: 'GET',
+      url,
+      headers: { accept, 'if-none-match': eTag },
+    })
+
+    expect(revalidated.statusCode).toBe(304)
+    expect(revalidated.body).toBe('')
+    expect(revalidated.headers['content-type']).toBeUndefined()
+    expect(revalidated.headers.etag).toBe(eTag)
+    expect(revalidated.headers.vary).toBe('Accept')
+    expect(revalidated.headers['x-transformations']).toBe('height:100,width:100,resizing_type:fill')
+    expect(headSpy).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.privateAssetUrl).not.toHaveBeenCalled()
+    expect(getSpy).not.toHaveBeenCalled()
+
+    const failedPrecondition = await appInstance.inject({
+      method: 'GET',
+      url,
+      headers: { accept, 'if-match': '"stale"', 'if-none-match': eTag },
+    })
+
+    expect(failedPrecondition.statusCode).toBe(412)
+    expect(failedPrecondition.json()).toMatchObject({
+      statusCode: '412',
+      code: ErrorCode.PreconditionFailed,
+      error: 'PreconditionFailed',
+    })
+    expect(headSpy).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.privateAssetUrl).not.toHaveBeenCalled()
+    expect(getSpy).not.toHaveBeenCalled()
   })
 
   it('will reject malformed jwt', async () => {
